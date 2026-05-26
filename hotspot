@@ -1,0 +1,1116 @@
+#!/usr/bin/env python3
+import os
+import re
+import sys
+import shlex
+import time
+import shutil
+import getpass
+import tempfile
+import subprocess
+from datetime import datetime
+from pathlib import Path
+
+APP = "DWAM Hotspot Ultra"
+CONFIG_PATH = "/etc/dwam-hotspot.conf"
+
+DEFAULTS = {
+    "CON_NAME": "dwam-hotspot",
+    "SSID": "Dwam-Hotspot",
+    "PASSWORD": "12345678",
+    "WIFI_IFACE": "wlp2s0",
+    "BAND": "bg",
+    "CHANNEL": "6",
+    "IPV4_ADDRESS": "10.42.0.1/24",
+}
+
+C = {
+    "reset": "\033[0m",
+    "bold": "\033[1m",
+    "dim": "\033[2m",
+    "red": "\033[31m",
+    "green": "\033[32m",
+    "yellow": "\033[33m",
+    "blue": "\033[34m",
+    "magenta": "\033[35m",
+    "cyan": "\033[36m",
+    "white": "\033[37m",
+    "bg_blue": "\033[44m",
+}
+
+if not sys.stdout.isatty():
+    C = {k: "" for k in C}
+
+
+def run(cmd, sudo=False, check=False, timeout=12):
+    full = list(cmd)
+    if sudo and os.geteuid() != 0:
+        full = ["sudo"] + full
+
+    try:
+        return subprocess.run(
+            full,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=check,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(full, 124, "", "Command timed out")
+
+
+def run_live(cmd, sudo=False):
+    full = list(cmd)
+    if sudo and os.geteuid() != 0:
+        full = ["sudo"] + full
+    return subprocess.call(full)
+
+
+def exists(cmd):
+    return shutil.which(cmd) is not None
+
+
+def clear():
+    os.system("clear")
+
+
+def color(text, name):
+    return f"{C.get(name, '')}{text}{C['reset']}"
+
+
+def ok(text):
+    print(color(f"✔ {text}", "green"))
+
+
+def warn(text):
+    print(color(f"⚠ {text}", "yellow"))
+
+
+def err(text):
+    print(color(f"✖ {text}", "red"))
+
+
+def info(text):
+    print(color(f"➜ {text}", "cyan"))
+
+
+def pause():
+    input(color("\nPress Enter to continue...", "dim"))
+
+
+def shell_quote(value):
+    value = str(value).replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{value}"'
+
+
+def load_config():
+    cfg = DEFAULTS.copy()
+
+    if Path(CONFIG_PATH).exists():
+        try:
+            for raw in Path(CONFIG_PATH).read_text(errors="ignore").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                key = key.strip()
+                val = val.strip()
+                try:
+                    parts = shlex.split(val)
+                    val = parts[0] if parts else ""
+                except Exception:
+                    val = val.strip("'\"")
+                if key in cfg:
+                    cfg[key] = val
+        except PermissionError:
+            err(f"Cannot read config: {CONFIG_PATH}")
+            print("Fix permission:")
+            print(f"sudo chmod 644 {CONFIG_PATH}")
+            sys.exit(1)
+
+    return cfg
+
+
+def save_config(cfg):
+    content = "\n".join([
+        "# DWAM Hotspot Ultra Configuration",
+        "",
+        f'CON_NAME={shell_quote(cfg["CON_NAME"])}',
+        f'SSID={shell_quote(cfg["SSID"])}',
+        f'PASSWORD={shell_quote(cfg["PASSWORD"])}',
+        f'WIFI_IFACE={shell_quote(cfg["WIFI_IFACE"])}',
+        f'BAND={shell_quote(cfg["BAND"])}',
+        f'CHANNEL={shell_quote(cfg["CHANNEL"])}',
+        f'IPV4_ADDRESS={shell_quote(cfg["IPV4_ADDRESS"])}',
+        "",
+    ])
+
+    with tempfile.NamedTemporaryFile("w", delete=False) as f:
+        f.write(content)
+        tmp = f.name
+
+    run(["install", "-m", "644", tmp, CONFIG_PATH], sudo=True, check=True)
+    os.unlink(tmp)
+
+
+def banner():
+    cfg = load_config()
+    active = is_active(cfg)
+    status = color("ONLINE", "green") if active else color("OFFLINE", "red")
+
+    print(color("╔══════════════════════════════════════════════════════════════════════╗", "cyan"))
+    print(color("║", "cyan") + color("  DWAM HOTSPOT ULTRA  ", "bold") + color(" :: Terminal Command Center", "dim") + " " * 22 + color("║", "cyan"))
+    print(color("╠══════════════════════════════════════════════════════════════════════╣", "cyan"))
+    print(color("║", "cyan") + f"  Status: {status}   SSID: {color(cfg['SSID'], 'yellow')}   IFACE: {color(cfg['WIFI_IFACE'], 'magenta')}".ljust(79) + color("║", "cyan"))
+    print(color("╚══════════════════════════════════════════════════════════════════════╝", "cyan"))
+    print()
+
+
+def require(cmd):
+    if not exists(cmd):
+        err(f"Missing command: {cmd}")
+        print("Install requirements:")
+        print("sudo apt install -y python3 network-manager iw dnsmasq-base ieee-data arp-scan nmap avahi-utils")
+        sys.exit(1)
+
+
+def nmcli(*args, sudo=False, check=False, timeout=12):
+    return run(["nmcli", *args], sudo=sudo, check=check, timeout=timeout)
+
+
+def detect_wifi_iface():
+    p = nmcli("-t", "-f", "DEVICE,TYPE", "device")
+    for line in p.stdout.splitlines():
+        parts = line.split(":")
+        if len(parts) >= 2 and parts[1] == "wifi":
+            return parts[0]
+    return ""
+
+
+def wifi_iface(cfg):
+    if cfg["WIFI_IFACE"] == "auto" or not cfg["WIFI_IFACE"].strip():
+        detected = detect_wifi_iface()
+        if not detected:
+            err("No WiFi interface found.")
+            print("Run: nmcli device status")
+            sys.exit(1)
+        return detected
+    return cfg["WIFI_IFACE"]
+
+
+def default_route_iface():
+    p = run(["ip", "route"])
+    for line in p.stdout.splitlines():
+        if line.startswith("default "):
+            parts = line.split()
+            if "dev" in parts:
+                return parts[parts.index("dev") + 1]
+    return ""
+
+
+def connection_exists(cfg):
+    p = nmcli("-t", "-f", "NAME", "connection", "show")
+    return cfg["CON_NAME"] in p.stdout.splitlines()
+
+
+def is_active(cfg):
+    p = nmcli("-t", "-f", "NAME", "connection", "show", "--active")
+    return cfg["CON_NAME"] in p.stdout.splitlines()
+
+
+def masked_password(pw):
+    if len(pw) <= 2:
+        return "*" * len(pw)
+    return "*" * max(0, len(pw) - 2) + pw[-2:]
+
+
+def check_environment():
+    require("nmcli")
+    require("ip")
+
+    p = run(["systemctl", "is-active", "NetworkManager"])
+    if p.stdout.strip() != "active":
+        err("NetworkManager is not active.")
+        print("Run: sudo systemctl enable --now NetworkManager")
+        sys.exit(1)
+
+    if not default_route_iface():
+        err("No default internet route found.")
+        print("Connect Ethernet first, then retry.")
+        sys.exit(1)
+
+
+def ap_support_warning():
+    if not exists("iw"):
+        warn("iw is not installed. AP support check skipped.")
+        return
+
+    p = run(["iw", "list"], timeout=8)
+    block = p.stdout
+    if "* AP" not in block:
+        warn("AP mode was not detected from iw list.")
+        warn("Trying anyway because your network already worked before.")
+
+
+def apply_connection(cfg):
+    iface = wifi_iface(cfg)
+
+    nmcli("radio", "wifi", "on", sudo=True, check=False)
+    nmcli("device", "set", iface, "managed", "yes", sudo=True, check=False)
+
+    if connection_exists(cfg):
+        cmd = [
+            "connection", "modify", cfg["CON_NAME"],
+            "connection.interface-name", iface,
+            "connection.autoconnect", "no",
+            "802-11-wireless.mode", "ap",
+            "802-11-wireless.band", cfg["BAND"],
+            "802-11-wireless.channel", cfg["CHANNEL"],
+            "802-11-wireless.ssid", cfg["SSID"],
+            "ipv4.method", "shared",
+            "ipv4.addresses", cfg["IPV4_ADDRESS"],
+            "ipv6.method", "ignore",
+            "wifi-sec.key-mgmt", "wpa-psk",
+            "wifi-sec.proto", "rsn",
+            "wifi-sec.pairwise", "ccmp",
+            "wifi-sec.group", "ccmp",
+            "wifi-sec.psk", cfg["PASSWORD"],
+        ]
+        nmcli(*cmd, sudo=True, check=True)
+    else:
+        nmcli(
+            "connection", "add",
+            "type", "wifi",
+            "ifname", iface,
+            "con-name", cfg["CON_NAME"],
+            "autoconnect", "no",
+            "ssid", cfg["SSID"],
+            sudo=True,
+            check=True,
+        )
+        apply_connection(cfg)
+
+
+def start_hotspot():
+    cfg = load_config()
+
+    if len(cfg["PASSWORD"]) < 8:
+        err("Password must be at least 8 characters.")
+        return
+
+    clear()
+    banner()
+    check_environment()
+
+    info("Igniting access point...")
+    print(f"Internet source : {color(default_route_iface(), 'green')}")
+    print(f"WiFi interface  : {color(wifi_iface(cfg), 'magenta')}")
+    print(f"SSID            : {color(cfg['SSID'], 'yellow')}")
+    print(f"Band / Channel  : {cfg['BAND']} / {cfg['CHANNEL']}")
+    print(f"Gateway         : {cfg['IPV4_ADDRESS']}")
+    print()
+
+    ap_support_warning()
+    apply_connection(cfg)
+
+    nmcli("connection", "down", cfg["CON_NAME"], sudo=True, check=False)
+    p = nmcli("connection", "up", cfg["CON_NAME"], sudo=True, check=False, timeout=20)
+
+    if p.returncode == 0:
+        print()
+        ok("Hotspot is online.")
+        print(f"SSID     : {cfg['SSID']}")
+        print(f"Password : {cfg['PASSWORD']}")
+    else:
+        err("Failed to start hotspot.")
+        print(p.stderr.strip() or p.stdout.strip())
+
+
+def stop_hotspot():
+    cfg = load_config()
+    clear()
+    banner()
+
+    info("Shutting down access point...")
+    if is_active(cfg):
+        p = nmcli("connection", "down", cfg["CON_NAME"], sudo=True, check=False)
+        if p.returncode == 0:
+            ok("Hotspot stopped.")
+        else:
+            err("Failed to stop hotspot.")
+            print(p.stderr.strip())
+    else:
+        warn("Hotspot is already offline.")
+
+
+def restart_hotspot():
+    stop_hotspot()
+    time.sleep(1)
+    start_hotspot()
+
+
+def status():
+    cfg = load_config()
+    clear()
+    banner()
+
+    print(color("SYSTEM STATUS", "bold"))
+    print("─" * 72)
+    print(f"Connection name : {cfg['CON_NAME']}")
+    print(f"SSID            : {cfg['SSID']}")
+    print(f"Password        : {masked_password(cfg['PASSWORD'])}")
+    print(f"WiFi interface  : {cfg['WIFI_IFACE']}")
+    print(f"Resolved iface  : {wifi_iface(cfg)}")
+    print(f"Band            : {cfg['BAND']}")
+    print(f"Channel         : {cfg['CHANNEL']}")
+    print(f"Gateway         : {cfg['IPV4_ADDRESS']}")
+    print(f"Internet iface  : {default_route_iface() or 'N/A'}")
+    print(f"Config          : {CONFIG_PATH}")
+    print()
+
+    print(color("NETWORK DEVICES", "bold"))
+    print("─" * 72)
+    print(nmcli("device", "status").stdout.strip())
+    print()
+
+    print(color("ACTIVE CONNECTION", "bold"))
+    print("─" * 72)
+    if is_active(cfg):
+        ok("ACTIVE")
+        p = nmcli("connection", "show", "--active", cfg["CON_NAME"])
+        for line in p.stdout.splitlines():
+            if any(x in line for x in ["GENERAL.NAME", "GENERAL.DEVICES", "IP4.ADDRESS", "IP4.GATEWAY", "IP4.DNS"]):
+                print(line)
+    else:
+        warn("INACTIVE")
+
+
+def read_leases():
+    lease_paths = []
+    for base in ["/var/lib/NetworkManager", "/run/NetworkManager", "/var/lib/misc"]:
+        b = Path(base)
+        if not b.exists():
+            continue
+        for f in b.rglob("*leases"):
+            if "dnsmasq" in f.name.lower() or "lease" in f.name.lower():
+                lease_paths.append(f)
+
+    leases = {}
+    for path in lease_paths:
+        try:
+            lines = path.read_text(errors="ignore").splitlines()
+        except Exception:
+            p = run(["cat", str(path)], sudo=True, timeout=4)
+            lines = p.stdout.splitlines()
+
+        for line in lines:
+            parts = line.split()
+            if len(parts) >= 4:
+                expiry, mac, ip, hostname = parts[:4]
+                mac = mac.lower()
+                expires_at = "unknown"
+                try:
+                    exp = int(expiry)
+                    if exp == 0:
+                        expires_at = "never"
+                    else:
+                        expires_at = datetime.fromtimestamp(exp).strftime("%Y-%m-%d %H:%M:%S")
+                except Exception:
+                    pass
+
+                leases[mac] = {
+                    "ip": ip,
+                    "hostname": hostname if hostname != "*" else "",
+                    "lease_expiry": expires_at,
+                    "lease_file": str(path),
+                }
+    return leases
+
+
+def parse_neighbors(iface):
+    p = run(["ip", "neigh", "show", "dev", iface])
+    neighbors = {}
+
+    for line in p.stdout.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        ip = parts[0]
+        mac = ""
+        state = parts[-1] if parts else ""
+        if "lladdr" in parts:
+            i = parts.index("lladdr")
+            if i + 1 < len(parts):
+                mac = parts[i + 1].lower()
+        if mac:
+            neighbors[mac] = {
+                "ip": ip,
+                "state": state,
+                "raw": line,
+            }
+    return neighbors
+
+
+def parse_station_dump(iface):
+    if not exists("iw"):
+        return {}
+
+    p = run(["iw", "dev", iface, "station", "dump"], sudo=True, timeout=8)
+    stations = {}
+    current = None
+
+    for raw in p.stdout.splitlines():
+        line = raw.rstrip()
+        m = re.match(r"^Station\s+([0-9a-fA-F:]{17})", line)
+        if m:
+            mac = m.group(1).lower()
+            current = {
+                "mac": mac,
+                "raw": [],
+            }
+            stations[mac] = current
+            continue
+
+        if current is None:
+            continue
+
+        current["raw"].append(line.strip())
+
+        if ":" in line:
+            key, val = line.strip().split(":", 1)
+            key = key.strip().lower().replace(" ", "_").replace("/", "_")
+            val = val.strip()
+            current[key] = val
+
+    return stations
+
+
+def load_vendor_db():
+    candidates = [
+        "/usr/share/ieee-data/oui.txt",
+        "/usr/share/nmap/nmap-mac-prefixes",
+        "/usr/share/arp-scan/ieee-oui.txt",
+        "/usr/share/arp-scan/mac-vendor.txt",
+    ]
+
+    db = {}
+    for file in candidates:
+        path = Path(file)
+        if not path.exists():
+            continue
+
+        try:
+            lines = path.read_text(errors="ignore").splitlines()
+        except Exception:
+            continue
+
+        for line in lines:
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+
+            m = re.match(r"^([0-9A-Fa-f]{6})\s+(.+)$", s)
+            if m:
+                db[m.group(1).upper()] = m.group(2).strip()
+                continue
+
+            m = re.match(r"^([0-9A-Fa-f]{2})[-:]([0-9A-Fa-f]{2})[-:]([0-9A-Fa-f]{2})\s+\(hex\)\s+(.+)$", s)
+            if m:
+                prefix = (m.group(1) + m.group(2) + m.group(3)).upper()
+                db[prefix] = m.group(4).strip()
+                continue
+
+    return db
+
+
+VENDOR_DB = None
+
+
+def mac_prefix(mac):
+    return mac.replace(":", "").replace("-", "").upper()[:6]
+
+
+def vendor_for(mac):
+    global VENDOR_DB
+    if VENDOR_DB is None:
+        VENDOR_DB = load_vendor_db()
+    return VENDOR_DB.get(mac_prefix(mac), "Unknown")
+
+
+def is_private_mac(mac):
+    try:
+        first = int(mac.split(":")[0], 16)
+        return bool(first & 0b00000010)
+    except Exception:
+        return False
+
+
+def human_bytes(value):
+    try:
+        n = float(str(value).split()[0])
+    except Exception:
+        return str(value or "N/A")
+
+    units = ["B", "KB", "MB", "GB", "TB"]
+    i = 0
+    while n >= 1024 and i < len(units) - 1:
+        n /= 1024
+        i += 1
+    return f"{n:.1f} {units[i]}"
+
+
+def seconds_human(value):
+    if not value:
+        return "N/A"
+    m = re.search(r"(\d+)", str(value))
+    if not m:
+        return str(value)
+    sec = int(m.group(1))
+    h = sec // 3600
+    sec %= 3600
+    mn = sec // 60
+    sec %= 60
+    if h:
+        return f"{h}h {mn}m {sec}s"
+    if mn:
+        return f"{mn}m {sec}s"
+    return f"{sec}s"
+
+
+def signal_quality(signal_text):
+    if not signal_text:
+        return "N/A"
+
+    m = re.search(r"-?\d+", signal_text)
+    if not m:
+        return "N/A"
+
+    dbm = int(m.group(0))
+    if dbm >= -50:
+        return f"{dbm} dBm / Excellent"
+    if dbm >= -60:
+        return f"{dbm} dBm / Very Good"
+    if dbm >= -70:
+        return f"{dbm} dBm / Good"
+    if dbm >= -80:
+        return f"{dbm} dBm / Weak"
+    return f"{dbm} dBm / Poor"
+
+
+def ping_latency(ip):
+    if not ip:
+        return "N/A"
+    p = run(["ping", "-c", "1", "-W", "1", ip], timeout=3)
+    m = re.search(r"time=([\d.]+)\s*ms", p.stdout)
+    if m:
+        return f"{m.group(1)} ms"
+    return "N/A"
+
+
+def reverse_hostname(ip):
+    if not ip:
+        return ""
+    p = run(["getent", "hosts", ip], timeout=3)
+    if p.stdout.strip():
+        parts = p.stdout.split()
+        if len(parts) >= 2:
+            return parts[1]
+
+    if exists("avahi-resolve-address"):
+        p = run(["avahi-resolve-address", "-4", ip], timeout=3)
+        if p.stdout.strip():
+            parts = p.stdout.split()
+            if len(parts) >= 2:
+                return parts[1].rstrip(".")
+    return ""
+
+
+def assemble_clients():
+    cfg = load_config()
+    iface = wifi_iface(cfg)
+
+    stations = parse_station_dump(iface)
+    leases = read_leases()
+    neighbors = parse_neighbors(iface)
+
+    macs = set(stations.keys()) | set(leases.keys()) | set(neighbors.keys())
+    clients = []
+
+    for mac in sorted(macs):
+        st = stations.get(mac, {})
+        le = leases.get(mac, {})
+        nb = neighbors.get(mac, {})
+
+        ip = le.get("ip") or nb.get("ip") or ""
+        hostname = le.get("hostname") or reverse_hostname(ip) or "Unknown"
+
+        clients.append({
+            "mac": mac,
+            "ip": ip or "Unknown",
+            "hostname": hostname,
+            "vendor": vendor_for(mac),
+            "private_mac": is_private_mac(mac),
+            "neighbor_state": nb.get("state", "Unknown"),
+            "lease_expiry": le.get("lease_expiry", "Unknown"),
+            "lease_file": le.get("lease_file", ""),
+            "signal": signal_quality(st.get("signal", "")),
+            "signal_avg": st.get("signal_avg", "N/A"),
+            "rx_bytes": human_bytes(st.get("rx_bytes", "")),
+            "tx_bytes": human_bytes(st.get("tx_bytes", "")),
+            "rx_packets": st.get("rx_packets", "N/A"),
+            "tx_packets": st.get("tx_packets", "N/A"),
+            "tx_retries": st.get("tx_retries", "N/A"),
+            "tx_failed": st.get("tx_failed", "N/A"),
+            "rx_bitrate": st.get("rx_bitrate", "N/A"),
+            "tx_bitrate": st.get("tx_bitrate", "N/A"),
+            "connected_time": seconds_human(st.get("connected_time", "")),
+            "inactive_time": st.get("inactive_time", "N/A"),
+            "authorized": st.get("authorized", "N/A"),
+            "authenticated": st.get("authenticated", "N/A"),
+            "associated": st.get("associated", "N/A"),
+            "wmm_wme": st.get("wmm_wme", st.get("wmm/wme", "N/A")),
+            "mfp": st.get("mfp", "N/A"),
+            "preamble": st.get("preamble", "N/A"),
+            "latency": ping_latency(ip) if ip else "N/A",
+            "raw_station": st.get("raw", []),
+        })
+
+    return clients
+
+
+def print_client_table(clients):
+    if not clients:
+        warn("No connected clients detected.")
+        print("If a phone is connected, open any website from it, then run: hotspot -clients")
+        return
+
+    print(color("CLIENT RADAR", "bold"))
+    print("─" * 110)
+    print(f"{'#':<3} {'IP':<15} {'HOSTNAME':<22} {'MAC':<18} {'SIGNAL':<22} {'RX/TX':<21} {'STATE':<10}")
+    print("─" * 110)
+
+    for i, d in enumerate(clients, 1):
+        rx_tx = f"{d['rx_bytes']} / {d['tx_bytes']}"
+        print(
+            f"{i:<3} "
+            f"{d['ip']:<15} "
+            f"{d['hostname'][:21]:<22} "
+            f"{d['mac']:<18} "
+            f"{d['signal'][:21]:<22} "
+            f"{rx_tx[:20]:<21} "
+            f"{d['neighbor_state']:<10}"
+        )
+
+    print("─" * 110)
+
+
+def print_client_details(clients):
+    for i, d in enumerate(clients, 1):
+        private_note = "Yes - likely randomized/private MAC" if d["private_mac"] else "No"
+        print()
+        print(color(f"DEVICE #{i}", "cyan"))
+        print("═" * 72)
+        print(f"IP Address       : {d['ip']}")
+        print(f"Hostname         : {d['hostname']}")
+        print(f"MAC Address      : {d['mac']}")
+        print(f"Vendor           : {d['vendor']}")
+        print(f"Private MAC      : {private_note}")
+        print(f"Neighbor State   : {d['neighbor_state']}")
+        print(f"Ping Latency     : {d['latency']}")
+        print()
+        print(color("WiFi Link", "bold"))
+        print(f"Signal           : {d['signal']}")
+        print(f"Signal Avg       : {d['signal_avg']}")
+        print(f"RX Bitrate       : {d['rx_bitrate']}")
+        print(f"TX Bitrate       : {d['tx_bitrate']}")
+        print(f"Connected Time   : {d['connected_time']}")
+        print(f"Inactive Time    : {d['inactive_time']}")
+        print(f"Authorized       : {d['authorized']}")
+        print(f"Authenticated    : {d['authenticated']}")
+        print(f"Associated       : {d['associated']}")
+        print(f"WMM/WME          : {d['wmm_wme']}")
+        print(f"MFP              : {d['mfp']}")
+        print(f"Preamble         : {d['preamble']}")
+        print()
+        print(color("Traffic", "bold"))
+        print(f"RX Bytes         : {d['rx_bytes']}")
+        print(f"TX Bytes         : {d['tx_bytes']}")
+        print(f"RX Packets       : {d['rx_packets']}")
+        print(f"TX Packets       : {d['tx_packets']}")
+        print(f"TX Retries       : {d['tx_retries']}")
+        print(f"TX Failed        : {d['tx_failed']}")
+        print()
+        print(color("DHCP", "bold"))
+        print(f"Lease Expiry     : {d['lease_expiry']}")
+        if d["lease_file"]:
+            print(f"Lease File       : {d['lease_file']}")
+
+
+def clients_view(pause_after=True):
+    cfg = load_config()
+    clear()
+    banner()
+
+    print(f"Interface: {color(wifi_iface(cfg), 'magenta')}")
+    print(f"Gateway  : {cfg['IPV4_ADDRESS']}")
+    print()
+
+    clients = assemble_clients()
+    print_client_table(clients)
+    print_client_details(clients)
+
+    print()
+    print(color("Note:", "yellow"))
+    print("- Unknown vendor usually means the phone is using Randomized MAC.")
+    print("- Hostname appears only if the device shares it through DHCP/mDNS.")
+    print("- For more aggressive discovery, use: hotspot -scan")
+
+    if pause_after:
+        pause()
+
+
+def live_radar():
+    try:
+        while True:
+            clients_view(pause_after=False)
+            print(color("\nLive mode: refresh every 2 seconds. Press Ctrl+C to exit.", "dim"))
+            time.sleep(2)
+    except KeyboardInterrupt:
+        print()
+        ok("Live radar closed.")
+
+
+def deep_scan():
+    cfg = load_config()
+    clear()
+    banner()
+
+    clients = assemble_clients()
+    print_client_table(clients)
+
+    if not clients:
+        pause()
+        return
+
+    if not exists("nmap"):
+        warn("nmap is not installed.")
+        print("Install it:")
+        print("sudo apt install -y nmap")
+        pause()
+        return
+
+    print()
+    warn("Deep scan may take a little time and can wake devices on the hotspot network.")
+    print("It will try to detect open ports/services for connected clients.")
+    answer = input("Continue? [y/N]: ").strip().lower()
+    if answer != "y":
+        return
+
+    for d in clients:
+        ip = d["ip"]
+        if not ip or ip == "Unknown":
+            continue
+
+        print()
+        print(color(f"DEEP SCAN: {ip} / {d['hostname']} / {d['mac']}", "cyan"))
+        print("═" * 72)
+
+        p = run(["nmap", "-Pn", "-F", "--host-timeout", "12s", ip], sudo=False, timeout=18)
+        output = p.stdout.strip() or p.stderr.strip()
+        print(output if output else "No scan output.")
+
+    pause()
+
+
+def diagnostics():
+    cfg = load_config()
+    clear()
+    banner()
+
+    sections = [
+        ("System", ["bash", "-lc", "lsb_release -a 2>/dev/null || cat /etc/os-release"]),
+        ("NetworkManager", ["systemctl", "is-active", "NetworkManager"]),
+        ("Devices", ["nmcli", "device", "status"]),
+        ("Default Route", ["bash", "-lc", "ip route | grep '^default ' || true"]),
+        ("AP Mode Support", ["bash", "-lc", "iw list 2>/dev/null | awk '/Supported interface modes:/,/Band/{print}' | grep -E '\\* AP|\\* managed|Supported interface modes' || true"]),
+        ("Active Hotspot", ["nmcli", "connection", "show", "--active", cfg["CON_NAME"]]),
+    ]
+
+    for title, cmd in sections:
+        print(color(title, "bold"))
+        print("─" * 72)
+        p = run(cmd, timeout=10)
+        print((p.stdout or p.stderr or "No output").strip())
+        print()
+
+    print(color("Recent NetworkManager Logs", "bold"))
+    print("─" * 72)
+    p = run(["journalctl", "-u", "NetworkManager", "-n", "80", "--no-pager"], sudo=True, timeout=12)
+    print((p.stdout or p.stderr or "No logs").strip())
+
+    pause()
+
+
+def change_credentials():
+    cfg = load_config()
+    clear()
+    banner()
+
+    print(color("CHANGE HOTSPOT IDENTITY", "bold"))
+    print("─" * 72)
+
+    new_ssid = input(f"New SSID [{cfg['SSID']}]: ").strip() or cfg["SSID"]
+
+    while True:
+        new_pw = getpass.getpass("New Password [hidden, min 8 chars]: ").strip()
+        if not new_pw:
+            warn("Password unchanged.")
+            new_pw = cfg["PASSWORD"]
+            break
+        confirm = getpass.getpass("Confirm Password: ").strip()
+
+        if new_pw != confirm:
+            err("Passwords do not match.")
+            continue
+
+        if len(new_pw) < 8:
+            err("Password must be at least 8 characters.")
+            continue
+
+        break
+
+    cfg["SSID"] = new_ssid
+    cfg["PASSWORD"] = new_pw
+    save_config(cfg)
+
+    ok("Credentials updated.")
+    print(f"SSID     : {cfg['SSID']}")
+    print(f"Password : {masked_password(cfg['PASSWORD'])}")
+
+    if input("\nRestart hotspot now? [y/N]: ").strip().lower() == "y":
+        restart_hotspot()
+    else:
+        print("Apply later with: hotspot -restart")
+
+    pause()
+
+
+def advanced_config():
+    cfg = load_config()
+
+    while True:
+        clear()
+        banner()
+        print(color("ADVANCED CONFIG", "bold"))
+        print("─" * 72)
+        print(f"1) WiFi interface  : {cfg['WIFI_IFACE']}")
+        print(f"2) Band            : {cfg['BAND']}")
+        print(f"3) Channel         : {cfg['CHANNEL']}")
+        print(f"4) Gateway         : {cfg['IPV4_ADDRESS']}")
+        print(f"5) Connection name : {cfg['CON_NAME']}")
+        print("6) Open raw config")
+        print("0) Back")
+        print()
+
+        choice = input("Choose: ").strip()
+
+        if choice == "1":
+            cfg["WIFI_IFACE"] = input("WiFi interface [auto/wlp2s0/...]: ").strip() or cfg["WIFI_IFACE"]
+        elif choice == "2":
+            cfg["BAND"] = input("Band [bg/a]: ").strip() or cfg["BAND"]
+        elif choice == "3":
+            cfg["CHANNEL"] = input("Channel [1/6/11 recommended]: ").strip() or cfg["CHANNEL"]
+        elif choice == "4":
+            cfg["IPV4_ADDRESS"] = input("Gateway CIDR [10.42.0.1/24]: ").strip() or cfg["IPV4_ADDRESS"]
+        elif choice == "5":
+            cfg["CON_NAME"] = input("Connection name: ").strip() or cfg["CON_NAME"]
+        elif choice == "6":
+            editor = os.environ.get("EDITOR", "nano")
+            run_live([editor, CONFIG_PATH], sudo=True)
+            cfg = load_config()
+            continue
+        elif choice == "0":
+            return
+        else:
+            warn("Invalid option.")
+            pause()
+            continue
+
+        save_config(cfg)
+        ok("Saved.")
+        time.sleep(0.8)
+
+
+def delete_connection():
+    cfg = load_config()
+    clear()
+    banner()
+
+    warn("This deletes only the NetworkManager hotspot connection, not the tool.")
+    answer = input("Continue? [y/N]: ").strip().lower()
+    if answer != "y":
+        return
+
+    nmcli("connection", "down", cfg["CON_NAME"], sudo=True, check=False)
+    if connection_exists(cfg):
+        p = nmcli("connection", "delete", cfg["CON_NAME"], sudo=True, check=False)
+        if p.returncode == 0:
+            ok("Connection deleted.")
+        else:
+            err("Failed to delete connection.")
+            print(p.stderr.strip())
+    else:
+        warn("Connection does not exist.")
+
+    pause()
+
+
+def help_screen():
+    clear()
+    banner()
+    print(f"""{APP}
+
+Commands:
+  hotspot
+  hotspot -start
+  hotspot -stop
+  hotspot -restart
+  hotspot -status
+  hotspot -clients
+  hotspot -watch
+  hotspot -scan
+  hotspot -set "SSID" "PASSWORD"
+  hotspot -diagnostics
+  hotspot -config
+  hotspot -delete
+  hotspot -help
+
+Recommended:
+  hotspot          Open command center
+  hotspot -clients Show rich connected device details
+  hotspot -watch   Live connected device radar
+  hotspot -scan    Optional nmap deep scan
+""")
+    pause()
+
+
+def quick_set(args):
+    if len(args) < 2:
+        print('Usage: hotspot -set "SSID" "PASSWORD"')
+        sys.exit(1)
+
+    ssid, pw = args[0], args[1]
+    if len(pw) < 8:
+        err("Password must be at least 8 characters.")
+        sys.exit(1)
+
+    cfg = load_config()
+    cfg["SSID"] = ssid
+    cfg["PASSWORD"] = pw
+    save_config(cfg)
+    ok("Settings saved.")
+    print("Apply with: hotspot -restart")
+
+
+def menu():
+    while True:
+        cfg = load_config()
+        clear()
+        banner()
+
+        print(color("COMMANDS", "bold"))
+        print("─" * 72)
+        print(color("1)", "cyan") + " Start Hotspot")
+        print(color("2)", "cyan") + " Stop Hotspot")
+        print(color("3)", "cyan") + " Restart Hotspot")
+        print(color("4)", "cyan") + " Change SSID / Password")
+        print(color("5)", "cyan") + " Client Radar")
+        print(color("6)", "cyan") + " Live Radar")
+        print(color("7)", "cyan") + " Deep Scan Connected Devices")
+        print(color("8)", "cyan") + " Status")
+        print(color("9)", "cyan") + " Diagnostics")
+        print(color("10)", "cyan") + " Advanced Config")
+        print(color("11)", "cyan") + " Delete Hotspot Connection")
+        print(color("0)", "cyan") + " Exit")
+        print()
+
+        choice = input(color("hotspot> ", "green")).strip()
+
+        if choice == "1":
+            start_hotspot()
+            pause()
+        elif choice == "2":
+            stop_hotspot()
+            pause()
+        elif choice == "3":
+            restart_hotspot()
+            pause()
+        elif choice == "4":
+            change_credentials()
+        elif choice == "5":
+            clients_view()
+        elif choice == "6":
+            live_radar()
+        elif choice == "7":
+            deep_scan()
+        elif choice == "8":
+            status()
+            pause()
+        elif choice == "9":
+            diagnostics()
+        elif choice == "10":
+            advanced_config()
+        elif choice == "11":
+            delete_connection()
+        elif choice == "0":
+            clear()
+            ok("Goodbye.")
+            return
+        else:
+            warn("Invalid command.")
+            time.sleep(0.8)
+
+
+def main():
+    args = sys.argv[1:]
+
+    if not args:
+        menu()
+        return
+
+    cmd = args[0]
+
+    if cmd in ["-start", "start"]:
+        start_hotspot()
+    elif cmd in ["-stop", "stop"]:
+        stop_hotspot()
+    elif cmd in ["-restart", "restart"]:
+        restart_hotspot()
+    elif cmd in ["-status", "status"]:
+        status()
+    elif cmd in ["-clients", "clients"]:
+        clients_view(pause_after=False)
+    elif cmd in ["-watch", "watch"]:
+        live_radar()
+    elif cmd in ["-scan", "scan", "-deep", "deep"]:
+        deep_scan()
+    elif cmd in ["-set", "set"]:
+        quick_set(args[1:])
+    elif cmd in ["-diagnostics", "diagnostics", "diag"]:
+        diagnostics()
+    elif cmd in ["-config", "config"]:
+        editor = os.environ.get("EDITOR", "nano")
+        run_live([editor, CONFIG_PATH], sudo=True)
+    elif cmd in ["-delete", "delete"]:
+        delete_connection()
+    elif cmd in ["-help", "--help", "help"]:
+        help_screen()
+    else:
+        err(f"Unknown command: {cmd}")
+        print("Run: hotspot -help")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
